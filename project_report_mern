@@ -1,0 +1,493 @@
+# NetBill — Netflix Billing & Subscription System
+## Comprehensive Project Report
+
+---
+
+## 1. Project Overview
+
+**NetBill** is a full-stack MERN application replicating the core billing, subscription, and content-access infrastructure of a streaming platform. Built as a DBMS course project to demonstrate database design, aggregation pipelines, JWT auth, atomic concurrency control, and financial audit trails.
+
+| Property | Value |
+|---|---|
+| **App Name** | NetBill — Subscription Management |
+| **Stack** | MongoDB Atlas + Express.js + React (Vite) + Node.js |
+| **Auth** | JWT (30-day expiry, bcryptjs password hashing) |
+| **Frontend** | `http://localhost:5173` |
+| **Backend** | `http://localhost:5000` |
+| **Payment** | Stripe (demo-mode fallback when keys not configured) |
+| **PDF** | jsPDF (client-side, zero server dependency) |
+
+---
+
+## 2. Directory Structure
+
+```
+dbms_mern/
+├── client/
+│   └── src/
+│       ├── api/axios.js            # Axios + JWT interceptor
+│       ├── context/AuthContext.jsx # Global auth state
+│       ├── components/
+│       │   ├── Navbar.jsx
+│       │   ├── ProtectedRoute.jsx
+│       │   ├── PlanCard.jsx
+│       │   ├── SessionManager.jsx
+│       │   └── InvoiceRow.jsx      # jsPDF download logic
+│       └── pages/
+│           ├── Login.jsx
+│           ├── Register.jsx
+│           ├── Dashboard.jsx
+│           ├── Plans.jsx           # Proration modal
+│           ├── Billing.jsx         # Cancel flow
+│           ├── Watch.jsx           # Session control
+│           └── AdminDashboard.jsx  # MRR, churn, revenue charts
+│
+├── server/
+│   ├── server.js                   # Entry point
+│   ├── config/db.js                # Atlas connection
+│   ├── middleware/
+│   │   ├── auth.js                 # JWT protect
+│   │   ├── rbac.js                 # authorize(role)
+│   │   └── checkSubscription.js
+│   ├── models/
+│   │   ├── User.js
+│   │   ├── Plan.js
+│   │   ├── Subscription.js
+│   │   └── Invoice.js
+│   ├── routes/
+│   │   ├── auth.js
+│   │   ├── plans.js
+│   │   ├── subscriptions.js
+│   │   ├── sessions.js
+│   │   ├── admin.js
+│   │   ├── users.js
+│   │   └── webhooks.js
+│   ├── seed-atlas.js               # 100 users + 300 invoices
+│   ├── verify-phase1.js
+│   ├── verify-phase2.js
+│   └── verify-phase3.js
+│
+└── plan/
+    ├── phase1.md  (Auth + Schema)
+    ├── phase2.md  (Subscriptions + Sessions)
+    └── phase3.md  (Financial UX + Analytics)
+```
+
+---
+
+## 3. Database Schema
+
+### 3.1 `users`
+
+| Field | Type | Constraints |
+|---|---|---|
+| `name` | String | required, max 50 |
+| `email` | String | required, unique, lowercase |
+| `password` | String | required, min 6, `select:false` |
+| `role` | String | enum: user/admin, default: user |
+| `stripeCustomerId` | String | nullable |
+| `activeSessionIds` | [String] | default: [] — concurrent screen UUIDs |
+| `deletedAt` | Date | soft-delete pattern |
+
+**Indexes:** `email` (unique), `deletedAt`, `role`
+
+**Behaviors:**
+- Pre-save hook: `bcrypt.genSalt(10)` → hashes password on every create/update
+- `matchPassword()` instance method: `bcrypt.compare(entered, hashed)`
+- `pre(/^find/)` query middleware: auto-excludes soft-deleted users
+
+---
+
+### 3.2 `plans`
+
+| Field | Type | Notes |
+|---|---|---|
+| `name` | String | unique |
+| `price` | Number | USD/month |
+| `maxScreens` | Number | concurrent stream limit |
+| `resolution` | String | enum: 480p/720p/1080p/4K |
+| `stripePriceId` | String | links to Stripe product |
+| `features` | [String] | bullet list |
+
+**Seeded Plans:**
+
+| Plan | Price | Screens | Resolution |
+|---|---|---|---|
+| Basic | $9.99/mo | 1 | 720p |
+| Standard | $14.99/mo | 2 | 1080p |
+| Premium | $19.99/mo | 4 | 4K + HDR |
+
+---
+
+### 3.3 `subscriptions`
+
+| Field | Type | Notes |
+|---|---|---|
+| `userId` | ObjectId → User | indexed |
+| `planId` | ObjectId → Plan | |
+| `stripeSubscriptionId` | String | `sub_fake_*` in demo mode |
+| `status` | String | incomplete / active / past_due / canceled / trialing |
+| `currentPeriodStart` | Date | billing cycle start |
+| `currentPeriodEnd` | Date | next billing date |
+| `canceledAt` | Date | set on cancel |
+
+**Compound Index:** `{ userId: 1, status: 1 }` — optimizes "get user's active subscription" query.
+
+**Seeded Distribution (99 users):** ~75% active, ~15% past_due, ~10% canceled
+
+---
+
+### 3.4 `invoices`
+
+| Field | Type | Notes |
+|---|---|---|
+| `userId` | ObjectId → User | indexed |
+| `subscriptionId` | ObjectId → Subscription | |
+| `stripeInvoiceId` | String | `in_fake_*` in demo |
+| `amountPaid` | Number | 0 for failed |
+| `currency` | String | default: usd |
+| `status` | String | paid / failed / pending |
+| `invoiceDate` | Date | spread over 6 months in seed |
+| `pdfUrl` | String | Stripe-hosted PDF (null in demo) |
+
+**Index:** `{ userId: 1, invoiceDate: -1 }` — optimizes user invoice history.
+
+**Seeded:** 300 invoices — ~90% paid, ~10% failed, randomized over 6 months.
+
+---
+
+## 4. Backend API Reference
+
+### 4.1 Auth — `/api/auth`
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| POST | `/register` | Public | Create user + Stripe customer |
+| POST | `/login` | Public | Validate credentials → JWT |
+| GET | `/me` | JWT | Current user profile |
+
+**Login MERN Lifecycle:**
+1. `Login.jsx` → `AuthContext.login()` → `POST /api/auth/login`
+2. `User.findOne({ email }).select('+password')` (password excluded by default)
+3. `user.matchPassword(pw)` → `bcrypt.compare(entered, hash)`
+4. `jwt.sign({ id }, JWT_SECRET, { expiresIn: '30d' })`
+5. Token stored in `localStorage`, React Router → `/dashboard`
+
+---
+
+### 4.2 Subscriptions — `/api/subscriptions`
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/checkout` | New subscription (Stripe or demo mode) |
+| GET | `/current` | Active sub with `.populate('planId')` |
+| POST | `/cancel` | Cancel + optional Stripe cancel |
+| GET | `/invoices` | History sorted by `invoiceDate: -1` |
+| GET | `/check-access` | 3-layer gate |
+| POST | `/preview-change` | Proration preview |
+| POST | `/change-plan` | Upgrade/downgrade + proration invoice |
+
+**`/check-access` — 3-Layer Guard:**
+1. Active subscription exists?
+2. `now < currentPeriodEnd`?
+3. `activeSessionIds.length < maxScreens`?
+
+**Proration Formula:**
+```
+Prorated = (daysRemaining / totalDays) × (newPrice − oldPrice)
+
+Example (Basic→Premium, 15 of 30 days left):
+(15/30) × ($19.99 − $9.99) = $5.00 charged
+```
+
+---
+
+### 4.3 Sessions — `/api/sessions`
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/start` | Register new screen (atomic) |
+| POST | `/stop` | Release screen slot |
+| POST | `/kick` | Force-remove another device |
+| GET | `/active` | List session UUIDs + max screens |
+
+**Atomic Session Start — Race Condition Prevention:**
+```js
+User.findOneAndUpdate(
+  {
+    _id: req.user._id,
+    $expr: { $lt: [{ $size: '$activeSessionIds' }, maxScreens] }
+  },
+  { $push: { activeSessionIds: sessionId } },
+  { new: true }
+)
+```
+The `$expr` guard and `$push` execute in **one atomic MongoDB write** — document-level locking prevents two concurrent requests from both passing the screen limit check.
+
+**Tab-close Cleanup:** `Watch.jsx` attaches a `beforeunload` listener using `navigator.sendBeacon()` to fire a `/sessions/stop` request even when the tab is closed — no ghost sessions.
+
+---
+
+### 4.4 Admin — `/api/admin`
+
+All routes: `protect` + `authorize('admin')` (double-gated)
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/analytics` | 7 aggregation pipelines |
+| GET | `/recent-invoices` | Last N invoices (audit trail) |
+| GET | `/complex-reports` | 5 advanced queries |
+
+**7 Analytics Pipelines:**
+1. **MRR** — `$match active` → `$lookup plans` → `$group sum(price)`
+2. **Churn Rate** — canceled last 30d / (active + canceled last 30d) × 100
+3. **Revenue by Plan** — group by plan name, sum revenue, count subscribers
+4. **Total Revenue** — sum all `paid` invoices
+5. **Revenue Over Time** — group by year+month (last 6 months)
+6. **User + Plan Stats** — `countDocuments()` totals
+7. **Status Distribution** — group subscriptions by status
+
+**5 Complex Report Queries:**
+1. Revenue by Tier (avg revenue per user per plan)
+2. Power Users (top 10 by active session count)
+3. Churn by Plan (per-plan churn rate)
+4. Invoice Success Rate (paid vs failed breakdown)
+5. Retention Risk (active subs expiring within 7 days, sorted by urgency)
+
+---
+
+### 4.5 Webhooks — `/api/webhooks`
+
+| Method | Endpoint | Notes |
+|---|---|---|
+| POST | `/stripe` | HMAC-SHA256 verified (or demo JSON parse) |
+| POST | `/simulate` | Dev-only simulator |
+
+**Handled Events:**
+
+| Stripe Event | Action |
+|---|---|
+| `checkout.session.completed` | Create subscription + first invoice |
+| `invoice.payment_succeeded` | active status + renew period dates + paid invoice |
+| `invoice.payment_failed` | past_due status + failed invoice |
+| `customer.subscription.updated` | sync status + period dates |
+| `customer.subscription.deleted` | canceled + clear `activeSessionIds` |
+
+> **Key Detail:** Webhook route uses `express.raw()` — registered **before** `express.json()` in `server.js`. Stripe's `constructEvent()` requires the raw body buffer for HMAC verification.
+
+---
+
+## 5. Frontend Architecture
+
+### 5.1 AuthContext
+
+Global React context persisting JWT to `localStorage`.
+
+| Value | Description |
+|---|---|
+| `user` | `{ _id, name, email, role }` |
+| `isAuthenticated` | `!!token && !!user` |
+| `isAdmin` | `user?.role === 'admin'` |
+| `login()` | POST login → setUser + setToken |
+| `logout()` | Clear localStorage + reset state |
+
+On mount: validates existing token via `GET /api/auth/me`, auto-clears if invalid.
+
+### 5.2 Page-by-Page Summary
+
+**Dashboard (`/dashboard`):**
+- Fetches `GET /subscriptions/current`
+- Shows: status badge, plan name, next billing date, quick actions
+
+**Plans (`/plans`):**
+- Parallel: `GET /plans` + `GET /subscriptions/current`
+- New sub → `POST /checkout`; existing sub → `POST /preview-change` → Proration Modal → `POST /change-plan`
+- Modal shows formula: `(daysRemaining ÷ totalDays) × priceDiff = $X`
+
+**Billing (`/billing`):**
+- Parallel: `GET /subscriptions/current` + `GET /subscriptions/invoices`
+- Shows plan/price/status/next billing date
+- Invoice table with `<InvoiceRow>` per row
+- Cancel: confirmation modal → `POST /subscriptions/cancel`
+
+**Watch (`/watch`):**
+- On mount: `GET /check-access` + `GET /sessions/active`
+- Play: `POST /sessions/start` → UUID registered atomically
+- Stop: `POST /sessions/stop` → UUID removed
+- Kick: `POST /sessions/kick` → frees another device's slot
+- Side panel: 3-check Access Control panel + screen counter `N/M`
+- `sendBeacon()` auto-releases on tab close
+
+**Admin Dashboard (`/admin`):**
+- Guard: `if (!isAdmin) → <Navigate to="/dashboard">`
+- Parallel: `GET /admin/analytics` + `GET /admin/recent-invoices?limit=10`
+- KPI cards: MRR, Active Subscribers, Churn Rate, Total Revenue
+- Revenue by Plan: horizontal bar chart (% of MRR)
+- Status Distribution: active/past_due/canceled/trialing counts
+- Revenue Timeline: vertical bar chart (last 6 months)
+- Audit Trail: 10 most recent invoices across all users
+
+### 5.3 PDF Invoice Generation (InvoiceRow.jsx)
+
+Client-side only — no server round-trip. Uses `jsPDF`:
+- Dark header with NETBILL red branding
+- Invoice ID, date, user ID
+- Line item table: description, color-coded status, amount
+- Total row + disclaimer footer
+- Saved as: `NetBill_Invoice_<invoiceId>.pdf`
+
+---
+
+## 6. Middleware Stack
+
+```
+protect (auth.js)
+  → Extract "Authorization: Bearer <token>"
+  → jwt.verify(token, JWT_SECRET)
+  → User.findById(decoded.id)  [auto-excludes soft-deleted]
+  → req.user = user → next()
+  → 401 if invalid
+
+authorize('admin') (rbac.js)
+  → req.user.role in allowedRoles?
+  → next() or 403 Forbidden
+
+checkSubscription (checkSubscription.js)
+  → Subscription.findOne({ userId, status:'active' })
+  → next() or 403 with reason
+```
+
+---
+
+## 7. Seeded Test Data
+
+Command: `node server/seed-atlas.js`
+
+| Collection | Count | Details |
+|---|---|---|
+| Plans | 3 | Basic/Standard/Premium |
+| Users | 100 | 1 admin + 99 users |
+| Subscriptions | 99 | ~75% active, ~15% past_due, ~10% canceled |
+| Invoices | 300 | ~90% paid, ~10% failed, 6-month spread |
+
+- **Admin:** `admin@netflix.com` / `password123`
+- **Users:** `user1@test.com` → `user99@test.com` / `password123`
+- **Power users:** Every 3rd user has 2 pre-seeded `activeSessionIds`
+
+---
+
+## 8. Test Suites
+
+| File | Coverage |
+|---|---|
+| `verify-phase1.js` | Registration, login, JWT, schema validation |
+| `verify-phase2.js` | Subscription lifecycle, concurrency, screen limits |
+| `verify-phase3.js` | Admin analytics, proration math, PDF, audit trail |
+
+Uses `supertest` + `mongodb-memory-server` — no Atlas connection needed for tests.
+
+---
+
+## 9. Key Design Decisions
+
+| # | Decision | Reason |
+|---|---|---|
+| 1 | `activeSessionIds` on `User` doc (not separate collection) | Enables atomic `$push + $expr` in one write — prevents race conditions |
+| 2 | Webhook uses `express.raw()` before `express.json()` | Stripe HMAC-SHA256 requires raw buffer, not parsed JSON |
+| 3 | Demo mode fallback on all Stripe calls | Full UI testable without Stripe account |
+| 4 | Proration always creates an Invoice record | Immutable audit trail — credits logged same as charges |
+| 5 | Soft delete on Users (`deletedAt`) | Preserves referential integrity for historical invoices |
+| 6 | `password: select: false` in schema | Never returned in queries unless explicitly `.select('+password')` |
+| 7 | `navigator.sendBeacon()` for tab-close cleanup | Guaranteed fire-and-forget even during browser unload |
+| 8 | `Promise.all()` for parallel data fetching | Cuts page load time by fetching subscription + invoices simultaneously |
+| 9 | RBAC via `authorize()` middleware | Clean separation: `protect` = who you are, `authorize` = what you can do |
+
+---
+
+## 10. Tech Stack
+
+### Backend
+| Package | Version | Purpose |
+|---|---|---|
+| express | ^4.21 | HTTP server |
+| mongoose | ^8.7 | MongoDB ODM |
+| jsonwebtoken | ^9.0 | JWT signing/verification |
+| bcryptjs | ^2.4 | Password hashing |
+| stripe | ^17.1 | Payment processing |
+| dotenv | ^16.4 | Env variables |
+| cors | ^2.8 | CORS policy |
+| nodemon | ^3.1 | Dev auto-restart |
+| supertest | ^7.2 | HTTP testing |
+| mongodb-memory-server | ^11.1 | In-memory DB for tests |
+
+### Frontend
+| Package | Version | Purpose |
+|---|---|---|
+| react | ^19.2 | UI framework |
+| react-router-dom | ^7.15 | Client routing |
+| axios | ^1.16 | HTTP + JWT interceptor |
+| jspdf | ^4.2 | Client-side PDF |
+| vite | ^8.0 | Build + dev server |
+
+---
+
+## 11. Environment Variables
+
+```env
+MONGO_URI=mongodb+srv://<user>:<pass>@cluster0.efpxrfm.mongodb.net/netflix_billing
+JWT_SECRET=netflix_billing_jwt_secret_change_me_in_production
+PORT=5000
+STRIPE_SECRET_KEY=sk_test_REPLACE_WITH_YOUR_KEY
+STRIPE_PUBLISHABLE_KEY=pk_test_REPLACE_WITH_YOUR_KEY
+STRIPE_WEBHOOK_SECRET=whsec_REPLACE_WITH_YOUR_WEBHOOK_SECRET
+CLIENT_URL=http://localhost:5173
+```
+> When `STRIPE_SECRET_KEY` contains "REPLACE", the app runs in demo mode automatically.
+
+---
+
+## 12. Run Commands
+
+```bash
+# Backend
+cd server && node server.js
+
+# Frontend
+cd client && npm run dev
+
+# Seed Atlas
+cd server && node seed-atlas.js
+
+# Tests
+cd server && node verify-phase1.js && node verify-phase2.js && node verify-phase3.js
+```
+
+---
+
+## 13. Feature Completion Matrix
+
+| Feature | Status | Location |
+|---|---|---|
+| User Registration + Login | ✅ | `routes/auth.js` |
+| JWT Authentication | ✅ | `middleware/auth.js` |
+| Role-Based Access Control | ✅ | `middleware/rbac.js` |
+| Plan Management | ✅ | `models/Plan.js`, `routes/plans.js` |
+| Subscription Lifecycle | ✅ | `routes/subscriptions.js` |
+| Upgrade/Downgrade + Proration | ✅ | `routes/subscriptions.js` |
+| Concurrent Screen Limit (Atomic) | ✅ | `routes/sessions.js` |
+| Session Kick | ✅ | `routes/sessions.js` |
+| Tab-Close Session Cleanup | ✅ | `Watch.jsx` (sendBeacon) |
+| Invoice History | ✅ | `models/Invoice.js` |
+| PDF Invoice Download | ✅ | `InvoiceRow.jsx` (jsPDF) |
+| Admin MRR Analytics | ✅ | `routes/admin.js` |
+| Admin Churn Rate | ✅ | `routes/admin.js` |
+| Revenue Over Time Chart | ✅ | `admin.js` + `AdminDashboard.jsx` |
+| Revenue by Plan Chart | ✅ | `admin.js` + `AdminDashboard.jsx` |
+| Audit Trail | ✅ | `routes/admin.js` |
+| Complex Reports (5 pipelines) | ✅ | `GET /admin/complex-reports` |
+| Stripe Webhook Handler | ✅ | `routes/webhooks.js` |
+| Webhook Demo Simulator | ✅ | `POST /api/webhooks/simulate` |
+| Soft Delete (Users) | ✅ | `models/User.js` |
+| MongoDB Atlas Indexing | ✅ | All models |
+| Automated Test Suites (3 phases) | ✅ | `verify-phase1/2/3.js` |
+| Atlas Production Seeder | ✅ | `seed-atlas.js` |
